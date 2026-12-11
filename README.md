@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://federicopantalone.github.io/composithor/"><b>▶ Abrir la app</b></a>
+  <a href="https://federicopantalone.github.io/ComposiThor/"><b>▶ Abrir la app</b></a>
 </p>
 
 ---
@@ -133,7 +133,7 @@ Do4+Fa4:0.5 Fa4:0.5 Re4+Fa4:0.5 Fa4:0.5 Do4+Fa4:0.5 Do4+Fa4:0.5 Re4+Fa4:0.5 Fa4:
 
 ## 🚀 Cómo usarla
 
-- **Online:** abre [federicopantalone.github.io/composithor](https://federicopantalone.github.io/composithor/) desde el ordenador o el móvil. No hace falta instalar nada.
+- **Online:** abre [federicopantalone.github.io/composithor](https://federicopantalone.github.io/ComposiThor/) desde el ordenador o el móvil. No hace falta instalar nada.
 - **Sin internet:** descarga `index.html` de este repositorio y ábrelo con cualquier navegador moderno (Chrome, Edge, Firefox o Safari). Todo funciona igual, salvo la creación de canciones con IA, que necesita conexión.
 
 ## 🛠️ Tecnología
