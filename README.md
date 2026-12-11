@@ -2,7 +2,7 @@
 <p align="center">
   <img src="composithor-logo.png" alt="Logo de ComposiThor" width="160">
 </p>
-
+ 
 <h1 align="center">ComposiThor</h1>
 
 <p align="center">
