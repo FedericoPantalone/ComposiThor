@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="https://composithor.pages.dev/"><b>▶ Abrir la app</b></a>
+  <a href="https://composithor.pages.dev/"><b>ComposiThor</b></a>
 </p>
 
 ---
