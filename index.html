@@ -1761,34 +1761,45 @@ voices.contrabass = (ctx, f, t, d, v, out) => bowedVoice(ctx, f, t, d, v, out, {
 
 function reedVoice(ctx, f, t, dur, vel, out, opts){
   const o = opts || {};
-  const attack = 0.06, release = 0.16;
+  const attack = o.attack || 0.05, release = o.release || 0.16;
   const end = t + Math.max(0.12, dur);
   const g = ctx.createGain();
   g.gain.setValueAtTime(0, t);
   g.gain.linearRampToValueAtTime(vel * (o.level || 0.27), t + attack);
-  g.gain.setValueAtTime(vel * (o.level || 0.27), end);
+  g.gain.setValueAtTime(vel * (o.level || 0.27) * (o.sustain || 1), end);
   g.gain.exponentialRampToValueAtTime(0.0005, end + release);
 
   const lp = ctx.createBiquadFilter();
   lp.type = "lowpass";
-  lp.frequency.value = Math.min(o.cutoff || 3800, f * (o.harm || 7));
-  lp.Q.value = 0.8;
+  lp.frequency.setValueAtTime(Math.min((o.cutoff || 3800), Math.max(900, f * (o.harm || 7) * 0.6)), t);
+  lp.frequency.linearRampToValueAtTime(Math.min((o.cutoff || 3800), Math.max(1200, f * (o.harm || 7))), t + attack);
+  lp.Q.value = o.lpQ || 0.8;
+
   const formant = ctx.createBiquadFilter();
   formant.type = "peaking";
   formant.frequency.value = o.formant || 1600;
-  formant.Q.value = 1.6;
+  formant.Q.value = o.formantQ || 1.6;
   formant.gain.value = o.formantGain || 5;
-  g.connect(lp); lp.connect(formant); formant.connect(out);
+
+  const formant2 = ctx.createBiquadFilter();
+  formant2.type = "peaking";
+  formant2.frequency.value = o.formant2 || 2800;
+  formant2.Q.value = o.formant2Q || 1.2;
+  formant2.gain.value = o.formant2Gain || 0;
+
+  g.connect(lp); lp.connect(formant); formant.connect(formant2); formant2.connect(out);
 
   const lfo = ctx.createOscillator();
-  lfo.frequency.value = 5.1;
+  lfo.frequency.value = o.vibRate || 5.1;
   const lfoG = ctx.createGain();
   lfoG.gain.setValueAtTime(0, t);
-  lfoG.gain.linearRampToValueAtTime(f * 0.0035, t + 0.25);
+  lfoG.gain.linearRampToValueAtTime(0, t + (o.vibDelay || 0.18));
+  lfoG.gain.linearRampToValueAtTime(f * (o.vibDepth || 0.0035), t + (o.vibDelay || 0.18) + 0.18);
   lfo.connect(lfoG);
   lfo.start(t); lfo.stop(end + release + 0.1);
 
-  for(const [ratio, type, amp] of [[1,"square",0.55],[1,"sawtooth",0.22],[2,"sine",0.12]]){
+  const partials = o.partials || [[1,"square",0.55],[1,"sawtooth",0.22],[2,"sine",0.12]];
+  for(const [ratio, type, amp] of partials){
     const osc = ctx.createOscillator();
     osc.type = type;
     osc.frequency.value = f * ratio;
@@ -1798,10 +1809,35 @@ function reedVoice(ctx, f, t, dur, vel, out, opts){
     osc.connect(og); og.connect(g);
     osc.start(t); osc.stop(end + release + 0.1);
   }
+
+  if(o.noise){
+    const n = ctx.createBufferSource();
+    n.buffer = noiseBuffer(ctx, Math.max(0.2, end - t + release), o.noiseColor || 0.12);
+    const bp = ctx.createBiquadFilter();
+    bp.type = "bandpass";
+    bp.frequency.value = o.noiseFreq || Math.min(5000, f * 4);
+    bp.Q.value = o.noiseQ || 0.8;
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0, t);
+    ng.gain.linearRampToValueAtTime(vel * o.noise, t + 0.02);
+    ng.gain.exponentialRampToValueAtTime(vel * o.noise * 0.25, t + 0.12);
+    ng.gain.setValueAtTime(vel * o.noise * 0.18, end);
+    ng.gain.exponentialRampToValueAtTime(0.0005, end + release);
+    n.connect(bp); bp.connect(ng); ng.connect(out);
+    n.start(t); n.stop(end + release + 0.1);
+  }
 }
-voices.clarinet = (ctx, f, t, d, v, out) => reedVoice(ctx, f, t, d, v, out, { formant:1500, cutoff:3000, harm:6, level:0.26, square:0.6 });
-voices.oboe = (ctx, f, t, d, v, out) => reedVoice(ctx, f, t, d, v, out, { formant:2400, cutoff:4200, harm:8, level:0.23, formantGain:7 });
-voices.sax = (ctx, f, t, d, v, out) => reedVoice(ctx, f, t, d, v, out, { formant:1100, cutoff:4400, harm:7, level:0.29, formantGain:8 });
+voices.clarinet = (ctx, f, t, d, v, out) => reedVoice(ctx, f, t, d, v, out, { formant:1500, cutoff:3000, harm:6, level:0.26, partials:[[1,"square",0.55],[1,"sawtooth",0.22],[2,"sine",0.12]] });
+voices.oboe = (ctx, f, t, d, v, out) => reedVoice(ctx, f, t, d, v, out, { formant:2400, cutoff:4200, harm:8, level:0.23, formantGain:7, partials:[[1,"square",0.5],[1,"sawtooth",0.28],[2,"sine",0.10],[3,"sine",0.05]] });
+voices.sax = (ctx, f, t, d, v, out) => reedVoice(ctx, f, t, d, v, out, {
+  level:0.30, attack:0.04, release:0.18, sustain:0.92,
+  cutoff:5200, harm:10, lpQ:0.9,
+  formant:850, formantQ:1.4, formantGain:7,
+  formant2:1700, formant2Q:1.1, formant2Gain:4,
+  vibRate:5.4, vibDelay:0.12, vibDepth:0.0045,
+  noise:0.03, noiseFreq:2200, noiseQ:0.7, noiseColor:0.18,
+  partials:[[1,"sawtooth",0.62],[2,"sawtooth",0.18],[3,"sine",0.10],[4,"sine",0.05],[1,"triangle",0.18]]
+});
 
 function brassVoice(ctx, f, t, dur, vel, out, opts){
   const o = opts || {};
