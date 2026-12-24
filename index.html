@@ -422,6 +422,18 @@
     </section>
   </div>
 
+<div class="modal" id="mp3Modal" hidden>
+  <div class="sheet" style="max-width:520px">
+    <h2>Exportando MP3</h2>
+    <p>Generando la canción. No cierres la página hasta que termine.</p>
+    <div class="progress-wrap show" id="mp3ProgressWrap" aria-live="polite" style="display:flex;max-width:none;margin:10px 0 6px">
+      <div class="progress-track"><div class="progress-fill" id="mp3ProgressFill"></div></div>
+      <span class="progress-label" id="mp3ProgressLabel">0%</span>
+    </div>
+    <p class="legend" id="mp3ProgressHint">Preparando…</p>
+  </div>
+</div>
+
 <div class="modal" id="scoreTextModal" hidden>
   <div class="sheet">
     <h2>Partitura actual</h2>
@@ -3089,15 +3101,17 @@ async function encodeMp3(buffer, kbps, onProgress){
 }
 
 function setMp3Progress(show, pct, label){
-  const wrap = document.getElementById('mp3ProgressWrap');
+  const modal = document.getElementById('mp3Modal');
   const fill = document.getElementById('mp3ProgressFill');
   const lab = document.getElementById('mp3ProgressLabel');
-  if(wrap) wrap.classList.toggle('show', !!show);
+  const hint = document.getElementById('mp3ProgressHint');
+  if(modal) modal.hidden = !show;
   if(fill){
     fill.classList.toggle('indeterminate', !!show && pct == null);
     fill.style.width = (pct == null ? '40%' : (Math.max(0, Math.min(100, pct)) + '%'));
   }
-  if(lab) lab.textContent = label || '';
+  if(lab) lab.textContent = (pct == null ? '' : (Math.max(0, Math.min(100, pct)) + '%'));
+  if(hint) hint.textContent = label || '';
 }
 
 async function exportMp3(){
@@ -3833,7 +3847,8 @@ document.addEventListener("keydown", (evt) => {
   if(evt.defaultPrevented || evt.ctrlKey || evt.metaKey || evt.altKey) return;
   if(isTypingTarget(evt.target)) return;
   const stm = document.getElementById('scoreTextModal');
-  if(!document.getElementById("modal").hidden || !document.getElementById("aiModal").hidden || (stm && !stm.hidden)) return;
+  const mp3m = document.getElementById('mp3Modal');
+  if(!document.getElementById("modal").hidden || !document.getElementById("aiModal").hidden || (stm && !stm.hidden) || (mp3m && !mp3m.hidden)) return;
   const step = keyStepByCode[evt.code];
   if(step === undefined) return;
   evt.preventDefault();
