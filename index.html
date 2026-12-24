@@ -427,6 +427,9 @@
       <span class="progress-label" id="mp3ProgressLabel">0%</span>
     </div>
     <p class="legend" id="mp3ProgressHint">Preparando…</p>
+    <div class="row" style="margin-top:14px">
+      <button class="act" id="mp3CancelBtn" type="button">Cancelar</button>
+    </div>
   </div>
 </div>
 
@@ -3096,6 +3099,7 @@ async function encodeMp3(buffer, kbps, onProgress){
   return new Blob(chunks, { type: "audio/mpeg" });
 }
 
+let mp3Cancelled = false;
 function setMp3Progress(show, pct, label){
   const modal = document.getElementById('mp3Modal');
   const fill = document.getElementById('mp3ProgressFill');
@@ -3115,6 +3119,7 @@ async function exportMp3(){
   const tracks = state.tracks.filter(t => !t.mute && (!anySolo || t.solo) && t.notes.length);
   if(!tracks.length){ flash("No hay notas para exportar"); return; }
 
+  mp3Cancelled = false;
   mp3Btn.disabled = true;
   const label = mp3Btn.textContent;
   mp3Btn.textContent = "Generando…";
@@ -3148,13 +3153,17 @@ async function exportMp3(){
 
     setMp3Progress(true, null, 'Renderizando audio…');
     await new Promise(r => setTimeout(r, 50));
+    if(mp3Cancelled) throw new Error('CANCELLED');
     const rendered = await off.startRendering();
+    if(mp3Cancelled) throw new Error('CANCELLED');
     setMp3Progress(true, 55, 'Codificando MP3 0%…');
     await new Promise(r => setTimeout(r, 20));
     const blob = await encodeMp3(rendered, 192, (p) => {
+      if(mp3Cancelled) throw new Error('CANCELLED');
       const pct = 55 + Math.round(p * 40);
       setMp3Progress(true, pct, 'Codificando MP3 ' + Math.round(p * 100) + '%');
     });
+    if(mp3Cancelled) throw new Error('CANCELLED');
 
     setMp3Progress(true, 98, 'Guardando…');
     const url = URL.createObjectURL(blob);
@@ -3168,15 +3177,26 @@ async function exportMp3(){
     setMp3Progress(true, 100, 'MP3 listo');
     flash("MP3 listo · " + Math.round(blob.size / 1024) + " KB");
   }catch(err){
-    console.error(err);
-    setMp3Progress(true, 100, 'Error');
-    flash("No se pudo crear el MP3: " + (err && err.message ? err.message : err));
+    if(err && err.message === 'CANCELLED'){
+      flash("Exportación cancelada");
+    } else {
+      console.error(err);
+      setMp3Progress(true, 100, 'Error');
+      flash("No se pudo crear el MP3: " + (err && err.message ? err.message : err));
+    }
   }finally{
     mp3Btn.disabled = false;
     mp3Btn.textContent = label;
-    setTimeout(() => setMp3Progress(false, 0, ''), 1800);
+    setTimeout(() => setMp3Progress(false, 0, ''), mp3Cancelled ? 0 : 800);
   }
 }
+
+document.addEventListener('click', (e) => {
+  if(e.target && e.target.id === 'mp3CancelBtn'){
+    mp3Cancelled = true;
+    setMp3Progress(false, 0, '');
+  }
+});
 
 /* =========================================================
    8. Texto (importar)
