@@ -371,6 +371,7 @@
     </div>
     <div class="actions">
       <button class="act" id="aiBtn"><svg class="ico"><use href="#i-ai"></use></svg><span>IA</span></button>
+      <button class="act" id="scoreTextBtn"><svg class="ico"><use href="#i-text"></use></svg><span>Partitura</span></button>
       <button class="act" id="importBtn"><svg class="ico"><use href="#i-text"></use></svg><span>Texto</span></button>
       <button class="act export" id="mp3Btn"><svg class="ico"><use href="#i-download"></use></svg><span>MP3</span></button>
     </div>
@@ -421,20 +422,19 @@
     </section>
   </div>
 
-  <details class="score-text-panel" id="scoreTextPanel" open>
-    <summary>
-      <span>Partitura actual (texto)</span>
-      <span class="st-badge" id="scoreTextBadge">se actualiza sola</span>
-    </summary>
-    <div class="st-body">
-      <textarea id="scoreTextArea" spellcheck="false" placeholder="Aquí aparece la partitura que suena. Puedes editarla y aplicar los cambios."></textarea>
-      <div class="st-row">
-        <button class="act" id="scoreTextRefresh" type="button">Actualizar desde pentagrama</button>
-        <button class="mini" id="scoreTextApply" type="button">Aplicar al pentagrama</button>
-        <span class="st-hint" id="scoreTextHint">Si editas el pentagrama, este texto se actualiza. Si editas este texto, pulsa "Aplicar al pentagrama".</span>
-      </div>
+<div class="modal" id="scoreTextModal" hidden>
+  <div class="sheet">
+    <h2>Partitura actual</h2>
+    <p>Esta es la partitura que suena ahora. Si editas el pentagrama, se actualiza. Si editas el texto aquí, pulsa <b>Aplicar al pentagrama</b> para que la canción cambie.</p>
+    <textarea id="scoreTextArea" spellcheck="false" placeholder="Aquí aparece la partitura que suena..."></textarea>
+    <p class="legend" id="scoreTextHint" style="margin-top:8px">Se actualiza sola al cambiar el pentagrama. También puedes aplicar con Ctrl+Enter.</p>
+    <div class="row">
+      <button class="act" id="scoreTextRefresh" type="button">Actualizar desde pentagrama</button>
+      <button class="act" id="scoreTextClose" type="button">Cerrar</button>
+      <button class="mini" id="scoreTextApply" type="button">Aplicar al pentagrama</button>
     </div>
-  </details>
+  </div>
+</div>
 
   <footer class="dock">
     <div class="dock-block">
@@ -3832,7 +3832,8 @@ document.addEventListener("keydown", (evt) => {
   }
   if(evt.defaultPrevented || evt.ctrlKey || evt.metaKey || evt.altKey) return;
   if(isTypingTarget(evt.target)) return;
-  if(!document.getElementById("modal").hidden || !document.getElementById("aiModal").hidden) return;
+  const stm = document.getElementById('scoreTextModal');
+  if(!document.getElementById("modal").hidden || !document.getElementById("aiModal").hidden || (stm && !stm.hidden)) return;
   const step = keyStepByCode[evt.code];
   if(step === undefined) return;
   evt.preventDefault();
@@ -4656,6 +4657,9 @@ function loadDemo(){
   const area = document.getElementById('scoreTextArea');
   const applyBtn = document.getElementById('scoreTextApply');
   const refreshBtn = document.getElementById('scoreTextRefresh');
+  const openBtn = document.getElementById('scoreTextBtn');
+  const closeBtn = document.getElementById('scoreTextClose');
+  const modal = document.getElementById('scoreTextModal');
   if(area){
     area.addEventListener('input', markScoreTextDirty);
     area.addEventListener('keydown', (e) => {
@@ -4664,6 +4668,13 @@ function loadDemo(){
   }
   if(applyBtn) applyBtn.addEventListener('click', applyScoreTextFromPanel);
   if(refreshBtn) refreshBtn.addEventListener('click', () => { scoreTextDirty = false; syncScoreText(true); });
+  if(openBtn) openBtn.addEventListener('click', () => {
+    scoreTextDirty = false;
+    syncScoreText(true);
+    if(modal) modal.hidden = false;
+    setTimeout(() => { if(area) area.focus(); }, 60);
+  });
+  if(closeBtn) closeBtn.addEventListener('click', () => { if(modal) modal.hidden = true; });
 })();
 
 /* =========================================================
