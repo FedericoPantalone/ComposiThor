@@ -374,6 +374,10 @@
       <button class="act" id="importBtn"><svg class="ico"><use href="#i-text"></use></svg><span>Texto</span></button>
       <button class="act export" id="mp3Btn"><svg class="ico"><use href="#i-download"></use></svg><span>MP3</span></button>
     </div>
+    <div class="progress-wrap" id="mp3ProgressWrap" aria-live="polite">
+      <div class="progress-track"><div class="progress-fill" id="mp3ProgressFill"></div></div>
+      <span class="progress-label" id="mp3ProgressLabel">0%</span>
+    </div>
   </header>
 
   <section class="rack" aria-label="Instrumentos">
@@ -416,6 +420,21 @@
       <p class="legend">La partitura y la curva de volumen usan la misma escala de compases.</p>
     </section>
   </div>
+
+  <details class="score-text-panel" id="scoreTextPanel" open>
+    <summary>
+      <span>Partitura actual (texto)</span>
+      <span class="st-badge" id="scoreTextBadge">se actualiza sola</span>
+    </summary>
+    <div class="st-body">
+      <textarea id="scoreTextArea" spellcheck="false" placeholder="Aquí aparece la partitura que suena. Puedes editarla y aplicar los cambios."></textarea>
+      <div class="st-row">
+        <button class="act" id="scoreTextRefresh" type="button">Actualizar desde pentagrama</button>
+        <button class="mini" id="scoreTextApply" type="button">Aplicar al pentagrama</button>
+        <span class="st-hint" id="scoreTextHint">Si editas el pentagrama, este texto se actualiza. Si editas este texto, pulsa "Aplicar al pentagrama".</span>
+      </div>
+    </div>
+  </details>
 
   <footer class="dock">
     <div class="dock-block">
@@ -519,6 +538,10 @@ volumen 0:100 8:50 16:100  (curva: negra:porcentaje; 0 es el inicio)</pre>
     </label>
     <label class="switch" style="margin-bottom:12px"><input type="checkbox" id="aiRemember" checked> Guardar la clave en este navegador</label>
     <div class="ai-status" id="aiStatus" hidden></div>
+    <div class="progress-wrap" id="aiProgressWrap" style="margin:8px 0 0;max-width:none" aria-live="polite">
+      <div class="progress-track"><div class="progress-fill indeterminate" id="aiProgressFill"></div></div>
+      <span class="progress-label" id="aiProgressLabel">Creando…</span>
+    </div>
     <div class="row">
       <button class="act" id="aiCancel">Cancelar</button>
       <button class="mini" id="aiGenerate">Crear canción</button>
@@ -3040,22 +3063,41 @@ function floatToInt16(channel, from, count){
   return out;
 }
 
-function encodeMp3(buffer, kbps){
+async function encodeMp3(buffer, kbps, onProgress){
   const enc = new lamejs.Mp3Encoder(2, buffer.sampleRate, kbps || 192);
   const left = buffer.getChannelData(0);
   const right = buffer.numberOfChannels > 1 ? buffer.getChannelData(1) : left;
   const block = 1152;
   const chunks = [];
+  let lastYield = 0;
   for(let i = 0; i < left.length; i += block){
     const count = Math.min(block, left.length - i);
     const l = floatToInt16(left, i, count);
     const r = floatToInt16(right, i, count);
     const chunk = enc.encodeBuffer(l, r);
     if(chunk.length) chunks.push(new Uint8Array(chunk));
+    if(onProgress && (i - lastYield) >= block * 80){
+      lastYield = i;
+      onProgress(i / left.length);
+      await new Promise(r => setTimeout(r, 0));
+    }
   }
   const last = enc.flush();
   if(last.length) chunks.push(new Uint8Array(last));
+  if(onProgress) onProgress(1);
   return new Blob(chunks, { type: "audio/mpeg" });
+}
+
+function setMp3Progress(show, pct, label){
+  const wrap = document.getElementById('mp3ProgressWrap');
+  const fill = document.getElementById('mp3ProgressFill');
+  const lab = document.getElementById('mp3ProgressLabel');
+  if(wrap) wrap.classList.toggle('show', !!show);
+  if(fill){
+    fill.classList.toggle('indeterminate', !!show && pct == null);
+    fill.style.width = (pct == null ? '40%' : (Math.max(0, Math.min(100, pct)) + '%'));
+  }
+  if(lab) lab.textContent = label || '';
 }
 
 async function exportMp3(){
@@ -3066,6 +3108,7 @@ async function exportMp3(){
   mp3Btn.disabled = true;
   const label = mp3Btn.textContent;
   mp3Btn.textContent = "Generando…";
+  setMp3Progress(true, 5, 'Preparando…');
 
   try{
     const spb = 60 / state.tempo;
@@ -3093,9 +3136,17 @@ async function exportMp3(){
       }
     });
 
+    setMp3Progress(true, 15, 'Renderizando audio…');
+    await new Promise(r => setTimeout(r, 30));
     const rendered = await off.startRendering();
-    const blob = encodeMp3(rendered, 192);
+    setMp3Progress(true, 55, 'Codificando MP3…');
+    await new Promise(r => setTimeout(r, 20));
+    const blob = await encodeMp3(rendered, 192, (p) => {
+      const pct = 55 + Math.round(p * 40);
+      setMp3Progress(true, pct, 'Codificando MP3 ' + Math.round(p * 100) + '%');
+    });
 
+    setMp3Progress(true, 98, 'Guardando…');
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -3104,13 +3155,16 @@ async function exportMp3(){
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 20000);
+    setMp3Progress(true, 100, 'MP3 listo');
     flash("MP3 listo · " + Math.round(blob.size / 1024) + " KB");
-  }catch(e){
-    console.error(e);
-    flash("No se pudo crear el MP3: " + e.message);
+  }catch(err){
+    console.error(err);
+    setMp3Progress(true, 100, 'Error');
+    flash("No se pudo crear el MP3: " + (err && err.message ? err.message : err));
   }finally{
     mp3Btn.disabled = false;
     mp3Btn.textContent = label;
+    setTimeout(() => setMp3Progress(false, 0, ''), 1800);
   }
 }
 
@@ -3672,6 +3726,7 @@ function rebuild(){
   syncBars();
   buildAutomation();
   save();
+  syncScoreText();
 }
 
 function syncBars(){
@@ -3793,6 +3848,78 @@ document.addEventListener("keyup", (evt) => {
 
 mp3Btn.addEventListener("click", exportMp3);
 
+function noteToken(note){
+  return nameOf(note);
+}
+function durToken(d){
+  const v = Math.round(d * 1000000) / 1000000;
+  return String(v);
+}
+function songText(){
+  const lines = [];
+  lines.push('tempo: ' + (state.tempo || 96));
+  lines.push('');
+  for(const tr of state.tracks){
+    const inst = instrumentById(tr.instrument);
+    const name = (tr.name && tr.name !== inst.name) ? (inst.name + ' - ' + tr.name) : inst.name;
+    lines.push('pista: ' + name);
+    const vol = Math.round((typeof tr.vol === 'number' ? tr.vol : 0.85) * 100);
+    if(vol !== 85) lines.push('volumen: ' + vol);
+    if(tr.automationOn && Array.isArray(tr.automation) && tr.automation.length){
+      const pts = tr.automation.slice().sort((a,b)=>a.t-b.t).map(pt => {
+        const t = Math.round(pt.t * 1000) / 1000;
+        const v = Math.round((pt.v || 0) * 100);
+        return t + ':' + v;
+      });
+      if(pts.length) lines.push('volumen ' + pts.join(' '));
+    }
+    const notes = (tr.notes || []).slice().sort((a,b)=> a.time-b.time || a.step-b.step || (a.dur-b.dur));
+    for(let i=0;i<notes.length;){
+      const t = notes[i].time;
+      const d = notes[i].dur;
+      const group = [notes[i]];
+      let j = i + 1;
+      while(j < notes.length && Math.abs(notes[j].time - t) < 0.0001 && Math.abs(notes[j].dur - d) < 0.0001){
+        group.push(notes[j]); j++;
+      }
+      const head = group.map(noteToken).join('+');
+      const tStr = Math.round(t * 1000) / 1000;
+      lines.push(head + ' ' + durToken(d) + ' ' + tStr);
+      i = j;
+    }
+    lines.push('');
+  }
+  return lines.join('\n').trim() + '\n';
+}
+
+let scoreTextDirty = false;
+function syncScoreText(force){
+  const area = document.getElementById('scoreTextArea');
+  if(!area) return;
+  if(scoreTextDirty && !force) return;
+  if(document.activeElement === area && !force) return;
+  const txt = songText();
+  if(area.value !== txt) area.value = txt;
+  const badge = document.getElementById('scoreTextBadge');
+  if(badge) badge.textContent = 'actualizada';
+}
+function markScoreTextDirty(){
+  scoreTextDirty = true;
+  const badge = document.getElementById('scoreTextBadge');
+  if(badge) badge.textContent = 'editada (sin aplicar)';
+}
+function applyScoreTextFromPanel(){
+  const area = document.getElementById('scoreTextArea');
+  if(!area) return;
+  const ok = applySongText(area.value);
+  if(ok){
+    scoreTextDirty = false;
+    syncScoreText(true);
+    const hint = document.getElementById('scoreTextHint');
+    if(hint){ hint.textContent = 'Cambios aplicados al pentagrama.'; setTimeout(()=>{ hint.textContent = 'Si editas el pentagrama, este texto se actualiza. Si editas este texto, pulsa "Aplicar al pentagrama".'; }, 2200); }
+  }
+}
+
 function applySongText(text){
   const parsed = parseSongText(text || "");
   const noteCount = parsed.tracks.reduce((sum, t) => sum + t.notes.length, 0);
@@ -3825,6 +3952,7 @@ function applySongText(text){
 
 /* Importar */
 document.getElementById("importBtn").addEventListener("click", () => {
+  importText.value = songText();
   modal.hidden = false;
   setTimeout(() => importText.focus(), 60);
 });
@@ -3945,10 +4073,18 @@ function fillProviderSelect(){
   aiProvider.value = AI_PROVIDERS[current] ? current : "openrouter";
 }
 
+function setAiProgress(show, label){
+  const wrap = document.getElementById('aiProgressWrap');
+  const lab = document.getElementById('aiProgressLabel');
+  if(wrap) wrap.classList.toggle('show', !!show);
+  if(lab && label) lab.textContent = label;
+}
 function aiStatus(message, isError){
   aiStatusBox.hidden = !message;
   aiStatusBox.textContent = message || "";
   aiStatusBox.classList.toggle("err", !!isError);
+  const lab = document.getElementById('aiProgressLabel');
+  if(lab && message) lab.textContent = isError ? 'Error' : ((message.length > 55) ? 'Creando…' : message);
 }
 
 function fillModelSelect(){
@@ -4339,6 +4475,7 @@ function cleanAiText(text){
 document.getElementById("aiBtn").addEventListener("click", () => {
   loadAiSettings();
   aiStatus("");
+  setAiProgress(false, '');
   aiResultWrap.hidden = true;
   aiModal.hidden = false;
   setTimeout(() => aiPrompt.focus(), 60);
@@ -4386,6 +4523,7 @@ aiGenerateBtn.addEventListener("click", async () => {
   aiGenerateBtn.disabled = true;
   const label = aiGenerateBtn.textContent;
   aiGenerateBtn.textContent = "Creando...";
+  setAiProgress(true, 'Creando canción…');
 
   const chain = modelChain(provider, aiModel.value);
   const minutes = parseFloat(aiMinutes.value) || 3;
@@ -4449,6 +4587,7 @@ aiGenerateBtn.addEventListener("click", async () => {
   }finally{
     aiGenerateBtn.disabled = false;
     aiGenerateBtn.textContent = label;
+    setAiProgress(false, '');
   }
 });
 
@@ -4510,6 +4649,22 @@ function loadDemo(){
   state.beats = 16;
   rebuild();
 }
+
+
+/* Panel de partitura actual */
+(function(){
+  const area = document.getElementById('scoreTextArea');
+  const applyBtn = document.getElementById('scoreTextApply');
+  const refreshBtn = document.getElementById('scoreTextRefresh');
+  if(area){
+    area.addEventListener('input', markScoreTextDirty);
+    area.addEventListener('keydown', (e) => {
+      if((e.ctrlKey || e.metaKey) && e.key === 'Enter'){ e.preventDefault(); applyScoreTextFromPanel(); }
+    });
+  }
+  if(applyBtn) applyBtn.addEventListener('click', applyScoreTextFromPanel);
+  if(refreshBtn) refreshBtn.addEventListener('click', () => { scoreTextDirty = false; syncScoreText(true); });
+})();
 
 /* =========================================================
    10. Arranque
