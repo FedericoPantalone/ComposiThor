@@ -421,14 +421,15 @@
 <div class="modal" id="mp3Modal" hidden>
   <div class="sheet" style="max-width:520px">
     <h2>Exportando MP3</h2>
-    <p>Generando la canción. No cierres la página hasta que termine.</p>
-    <div class="progress-wrap show" id="mp3ProgressWrap" aria-live="polite" style="display:flex;max-width:none;margin:10px 0 6px">
-      <div class="progress-track"><div class="progress-fill" id="mp3ProgressFill"></div></div>
-      <span class="progress-label" id="mp3ProgressLabel">0%</span>
+    <p id="mp3ProgressHint">Preparando…</p>
+    <div class="progress-wrap show" id="mp3ProgressWrap" aria-live="polite" style="display:flex;max-width:none;margin:14px 0 8px">
+      <div class="progress-track" style="height:12px"><div class="progress-fill" id="mp3ProgressFill" style="width:5%"></div></div>
+      <span class="progress-label" id="mp3ProgressLabel" style="min-width:52px;text-align:right">0%</span>
     </div>
-    <p class="legend" id="mp3ProgressHint">Preparando…</p>
+    <p class="legend" id="mp3ProgressDetail">Tiempo transcurrido: 0 s</p>
+    <p class="legend" style="margin-top:8px">Durante el renderizado la pantalla puede quedarse quieta unos segundos. En la codificación verás el porcentaje real.</p>
     <div class="row" style="margin-top:14px">
-      <button class="act" id="mp3CancelBtn" type="button">Cancelar</button>
+      <button class="act" id="mp3CancelBtn" type="button">Cancelar exportación</button>
     </div>
   </div>
 </div>
@@ -3136,18 +3137,21 @@ async function encodeMp3(buffer, kbps, onProgress){
 }
 
 let mp3Cancelled = false;
-function setMp3Progress(show, pct, label){
+function setMp3Progress(show, pct, label, detail){
   const modal = document.getElementById('mp3Modal');
   const fill = document.getElementById('mp3ProgressFill');
   const lab = document.getElementById('mp3ProgressLabel');
   const hint = document.getElementById('mp3ProgressHint');
+  const det = document.getElementById('mp3ProgressDetail');
   if(modal) modal.hidden = !show;
   if(fill){
     fill.classList.toggle('indeterminate', !!show && pct == null);
-    fill.style.width = (pct == null ? '40%' : (Math.max(0, Math.min(100, pct)) + '%'));
+    fill.style.width = (pct == null ? '35%' : (Math.max(0, Math.min(100, pct)) + '%'));
+    if(pct == null) fill.style.minWidth = '80px'; else fill.style.minWidth = '';
   }
   if(lab) lab.textContent = (pct == null ? '...' : (Math.max(0, Math.min(100, pct)) + '%'));
-  if(hint) hint.textContent = label || '';
+  if(hint && label != null) hint.textContent = label || '';
+  if(det && detail != null) det.textContent = detail;
 }
 
 async function exportMp3(){
@@ -3159,7 +3163,16 @@ async function exportMp3(){
   mp3Btn.disabled = true;
   const label = mp3Btn.textContent;
   mp3Btn.textContent = "Generando…";
-  setMp3Progress(true, 5, 'Preparando…');
+  const startedAt = Date.now();
+  let timer = null;
+  const tick = () => {
+    const s = Math.floor((Date.now() - startedAt) / 1000);
+    const det = document.getElementById('mp3ProgressDetail');
+    if(det) det.textContent = 'Tiempo transcurrido: ' + s + ' s';
+  };
+  timer = setInterval(tick, 500);
+  tick();
+  setMp3Progress(true, 5, 'Preparando exportación…', 'Tiempo transcurrido: 0 s');
 
   try{
     const spb = 60 / state.tempo;
@@ -3187,21 +3200,24 @@ async function exportMp3(){
       }
     });
 
-    setMp3Progress(true, null, 'Renderizando audio…');
-    await new Promise(r => setTimeout(r, 50));
+    setMp3Progress(true, null, 'Renderizando audio… (puede tardar unos segundos)', null);
+    // give the browser a chance to paint the modal before heavy rendering
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    await new Promise(r => setTimeout(r, 80));
     if(mp3Cancelled) throw new Error('CANCELLED');
     const rendered = await off.startRendering();
     if(mp3Cancelled) throw new Error('CANCELLED');
-    setMp3Progress(true, 55, 'Codificando MP3 0%…');
+
+    setMp3Progress(true, 55, 'Codificando MP3 0%…', null);
     await new Promise(r => setTimeout(r, 20));
     const blob = await encodeMp3(rendered, 192, (p) => {
       if(mp3Cancelled) throw new Error('CANCELLED');
       const pct = 55 + Math.round(p * 40);
-      setMp3Progress(true, pct, 'Codificando MP3 ' + Math.round(p * 100) + '%');
+      setMp3Progress(true, pct, 'Codificando MP3 ' + Math.round(p * 100) + '%', null);
     });
     if(mp3Cancelled) throw new Error('CANCELLED');
 
-    setMp3Progress(true, 98, 'Guardando…');
+    setMp3Progress(true, 98, 'Guardando archivo…', null);
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
@@ -3210,27 +3226,28 @@ async function exportMp3(){
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 20000);
-    setMp3Progress(true, 100, 'MP3 listo');
+    setMp3Progress(true, 100, 'MP3 listo', 'Listo en ' + Math.floor((Date.now() - startedAt) / 1000) + ' s');
     flash("MP3 listo · " + Math.round(blob.size / 1024) + " KB");
   }catch(err){
     if(err && err.message === 'CANCELLED'){
       flash("Exportación cancelada");
     } else {
       console.error(err);
-      setMp3Progress(true, 100, 'Error');
+      setMp3Progress(true, 100, 'Error al exportar', String(err && err.message ? err.message : err));
       flash("No se pudo crear el MP3: " + (err && err.message ? err.message : err));
     }
   }finally{
+    if(timer) clearInterval(timer);
     mp3Btn.disabled = false;
     mp3Btn.textContent = label;
-    setTimeout(() => setMp3Progress(false, 0, ''), mp3Cancelled ? 0 : 800);
+    setTimeout(() => setMp3Progress(false, 0, '', ''), mp3Cancelled ? 0 : 1200);
   }
 }
 
 document.addEventListener('click', (e) => {
   if(e.target && e.target.id === 'mp3CancelBtn'){
     mp3Cancelled = true;
-    setMp3Progress(false, 0, '');
+    setMp3Progress(false, 0, '', 'Cancelado');
   }
 });
 
