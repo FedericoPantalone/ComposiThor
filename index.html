@@ -3203,9 +3203,18 @@ async function exportMp3(){
     setMp3Progress(true, null, 'Renderizando audio… (puede tardar unos segundos)', null);
     // give the browser a chance to paint the modal before heavy rendering
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-    await new Promise(r => setTimeout(r, 80));
+    await new Promise(r => setTimeout(r, 120));
     if(mp3Cancelled) throw new Error('CANCELLED');
-    const rendered = await off.startRendering();
+    let rendered;
+    try {
+      rendered = await Promise.race([
+        off.startRendering(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('La renderización tardó demasiado. Prueba con una canción más corta.')), 180000))
+      ]);
+    } catch(renderErr) {
+      if(mp3Cancelled) throw new Error('CANCELLED');
+      throw renderErr;
+    }
     if(mp3Cancelled) throw new Error('CANCELLED');
 
     setMp3Progress(true, 55, 'Codificando MP3 0%…', null);
