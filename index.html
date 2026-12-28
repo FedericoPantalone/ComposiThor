@@ -3182,7 +3182,6 @@ self.onmessage = async (e) => {
   const msg = e.data || {};
   if(msg.type !== 'export') return;
   try{
-    if(typeof OfflineAudioContext === 'undefined') throw new Error('OfflineAudioContext no disponible en este navegador');
     const payload = msg.payload;
     state.tempo = payload.tempo;
     state.beats = payload.beats;
@@ -3194,7 +3193,9 @@ self.onmessage = async (e) => {
     const spb = 60 / state.tempo;
     const seconds = (function(){ let max = state.beats; for(const tr of state.tracks){ for(const n of (tr.notes||[])) max = Math.max(max, n.time + n.dur); } return Math.ceil(Math.max(max,4)/4)*4; })() * spb + 4;
     const rate = 44100;
-    const off = new OfflineAudioContext(2, Math.ceil(seconds * rate), rate);
+    const Offline = self.OfflineAudioContext || self.webkitOfflineAudioContext;
+    if(!Offline) throw new Error('OfflineAudioContext no disponible en este navegador');
+    const off = new Offline(2, Math.ceil(seconds * rate), rate);
     const chain = buildMaster(off);
     setDelayTempo(chain, state.tempo);
     const room = mixHeadroom(tracks.length);
@@ -3293,10 +3294,51 @@ async function exportMp3(){
     };
 
     setMp3Progress(true, null, 'Renderizando audio…', 'Iniciando renderizado');
-    const blob = await exportMp3ViaWorker(payload, (pct, msg) => {
-      if(mp3Cancelled) return;
-      setMp3Progress(true, pct, msg || 'Exportando…', null);
-    });
+    let blob;
+    try {
+      blob = await exportMp3ViaWorker(payload, (pct, msg) => {
+        if(mp3Cancelled) return;
+        setMp3Progress(true, pct, msg || 'Exportando…', null);
+      });
+    } catch(workerErr) {
+      if(mp3Cancelled) throw workerErr;
+      console.warn('Worker export failed, fallback to main thread', workerErr);
+      // Fallback en hilo principal
+      setMp3Progress(true, null, 'Renderizando audio (modo compatibilidad)…', 'Puede tardar y la pantalla puede quedarse quieta');
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await new Promise(r => setTimeout(r, 120));
+      const spb = 60 / state.tempo;
+      const seconds = songBeats() * spb + 4;
+      const rate = 44100;
+      const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      if(!Offline) throw workerErr;
+      const off = new Offline(2, Math.ceil(seconds * rate), rate);
+      const chain = buildMaster(off);
+      setDelayTempo(chain, state.tempo);
+      const room = mixHeadroom(tracks.length);
+      const main = off.createGain(); main.gain.value = room; main.connect(chain.master);
+      const rev = off.createGain(); rev.gain.value = room; rev.connect(chain.send);
+      const dly = off.createGain(); dly.gain.value = room; dly.connect(chain.delay);
+      const buses = new Map();
+      state.tracks.forEach((tr, index) => buses.set(tr, makeTrackBus(off, tr, index, { dry: main, rev, dly })));
+      for(const tr of state.tracks) scheduleTrackGain(buses.get(tr).gain, tr, 0.1, spb);
+      state.tracks.forEach((tr, index) => {
+        if(tr.mute || (anySolo && !tr.solo)) return;
+        const bus = buses.get(tr);
+        for(const p of performNotes(tr, index)){
+          playVoice(off, tr.instrument, freqOf(p.note), Math.max(0.02, 0.1 + p.note.time * spb + p.off), p.note.dur * spb, p.vel, bus);
+        }
+      });
+      if(mp3Cancelled) throw new Error('CANCELLED');
+      const rendered = await off.startRendering();
+      if(mp3Cancelled) throw new Error('CANCELLED');
+      setMp3Progress(true, 55, 'Codificando MP3 0%…', null);
+      blob = await encodeMp3(rendered, 192, (p) => {
+        if(mp3Cancelled) throw new Error('CANCELLED');
+        const pct = 55 + Math.round(p * 40);
+        setMp3Progress(true, pct, 'Codificando MP3 ' + Math.round(p * 100) + '%', null);
+      });
+    }
     if(mp3Cancelled) throw new Error('CANCELLED');
 
     setMp3Progress(true, 98, 'Guardando archivo…', null);
