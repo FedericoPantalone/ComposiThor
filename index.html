@@ -3163,7 +3163,8 @@ function buildExportWorkerSource(){
   const strumStart = scriptText.indexOf('const STRUM');
   const perfEnd = scriptText.indexOf('function collectEvents');
   const encStart = scriptText.indexOf('function floatToInt16');
-  const encEnd = scriptText.indexOf('function parseSongText', encStart);
+  let encEnd = scriptText.indexOf('function buildExportWorkerSource', encStart);
+  if(encEnd < 0) encEnd = scriptText.indexOf('function parseSongText', encStart);
   if(autoStart<0||autoEnd<0||strumStart<0||perfEnd<0||encStart<0||encEnd<0) throw new Error('chunks missing');
   const chunkAuto = scriptText.slice(autoStart, autoEnd);
   const chunkPerf = scriptText.slice(strumStart, perfEnd);
@@ -3181,6 +3182,7 @@ self.onmessage = async (e) => {
   const msg = e.data || {};
   if(msg.type !== 'export') return;
   try{
+    if(typeof OfflineAudioContext === 'undefined') throw new Error('OfflineAudioContext no disponible en este navegador');
     const payload = msg.payload;
     state.tempo = payload.tempo;
     state.beats = payload.beats;
