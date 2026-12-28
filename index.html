@@ -3143,6 +3143,7 @@ function setMp3Progress(show, pct, label, detail){
   const lab = document.getElementById('mp3ProgressLabel');
   const hint = document.getElementById('mp3ProgressHint');
   const det = document.getElementById('mp3ProgressDetail');
+  if(show && mp3HideTimer){ clearTimeout(mp3HideTimer); mp3HideTimer = 0; }
   if(modal) modal.hidden = !show;
   if(fill){
     fill.classList.toggle('indeterminate', !!show && pct == null);
@@ -3154,119 +3155,515 @@ function setMp3Progress(show, pct, label, detail){
   if(det && detail != null) det.textContent = detail;
 }
 
-function buildExportWorkerSource(){
-  const scriptText = Array.from(document.scripts).map(s=>s.textContent||'').join('\n');
-  function cut(a,b){ const ia=scriptText.indexOf(a); const ib=scriptText.indexOf(b, ia); if(ia<0||ib<0) throw new Error('chunk:'+a.slice(0,30)); return scriptText.slice(ia,ib); }
-  const chunk1 = cut('const NOTE_NAMES = [', 'function buildScore(){');
-  const autoStart = scriptText.indexOf('function automationValueAt');
-  const autoEnd = scriptText.indexOf('function smoothPath', autoStart);
-  const strumStart = scriptText.indexOf('const STRUM');
-  const perfEnd = scriptText.indexOf('function collectEvents');
-  const encStart = scriptText.indexOf('function floatToInt16');
-  let encEnd = scriptText.indexOf('function buildExportWorkerSource', encStart);
-  if(encEnd < 0) encEnd = scriptText.indexOf('function parseSongText', encStart);
-  if(autoStart<0||autoEnd<0||strumStart<0||perfEnd<0||encStart<0||encEnd<0) throw new Error('chunks missing');
-  const chunkAuto = scriptText.slice(autoStart, autoEnd);
-  const chunkPerf = scriptText.slice(strumStart, perfEnd);
-  const chunkEnc = scriptText.slice(encStart, encEnd);
-  return `
-const window = self;
-const document = {getElementById:()=>null,createElement:()=>({getContext:()=>({measureText:()=>({width:10}),font:''}),style:{}}),querySelector:()=>null,body:{appendChild:()=>{},removeChild:()=>{}}};
-const localStorage = {getItem:()=>null,setItem:()=>{},removeItem:()=>{}};
-const alert = ()=>{};
-${chunk1}
-${chunkAuto}
-${chunkPerf}
-${chunkEnc}
-self.onmessage = async (e) => {
-  const msg = e.data || {};
-  if(msg.type !== 'export') return;
-  try{
-    const payload = msg.payload;
-    state.tempo = payload.tempo;
-    state.beats = payload.beats;
-    state.tracks = payload.tracks;
-    state.loop = false;
-    const anySolo = state.tracks.some(t => t.solo);
-    const tracks = state.tracks.filter(t => !t.mute && (!anySolo || t.solo) && t.notes && t.notes.length);
-    if(!tracks.length){ self.postMessage({type:'error', error:'No hay notas para exportar'}); return; }
-    const spb = 60 / state.tempo;
-    const seconds = (function(){ let max = state.beats; for(const tr of state.tracks){ for(const n of (tr.notes||[])) max = Math.max(max, n.time + n.dur); } return Math.ceil(Math.max(max,4)/4)*4; })() * spb + 4;
-    const rate = 44100;
-    const Offline = self.OfflineAudioContext || self.webkitOfflineAudioContext;
-    if(!Offline) throw new Error('OfflineAudioContext no disponible en este navegador');
-    const off = new Offline(2, Math.ceil(seconds * rate), rate);
-    const chain = buildMaster(off);
-    setDelayTempo(chain, state.tempo);
-    const room = mixHeadroom(tracks.length);
-    const main = off.createGain(); main.gain.value = room; main.connect(chain.master);
-    const rev = off.createGain(); rev.gain.value = room; rev.connect(chain.send);
-    const dly = off.createGain(); dly.gain.value = room; dly.connect(chain.delay);
-    const buses = new Map();
-    state.tracks.forEach((tr, index) => buses.set(tr, makeTrackBus(off, tr, index, { dry: main, rev, dly })));
-    for(const tr of state.tracks) scheduleTrackGain(buses.get(tr).gain, tr, 0.1, spb);
-    state.tracks.forEach((tr, index) => {
-      if(tr.mute || (anySolo && !tr.solo)) return;
-      const bus = buses.get(tr);
-      for(const p of performNotes(tr, index)){
-        playVoice(off, tr.instrument, freqOf(p.note), Math.max(0.02, 0.1 + p.note.time * spb + p.off), p.note.dur * spb, p.vel, bus);
-      }
-    });
-    self.postMessage({type:'progress', pct:null, label:'Renderizando audio…'});
-    const rendered = await off.startRendering();
-    self.postMessage({type:'progress', pct:55, label:'Codificando MP3 0%…'});
-    const blob = await encodeMp3(rendered, 192, (p) => {
-      const pct = 55 + Math.round(p * 40);
-      self.postMessage({type:'progress', pct, label:'Codificando MP3 ' + Math.round(p * 100) + '%'});
-    });
-    const buf = await blob.arrayBuffer();
-    self.postMessage({type:'done', buffer: buf, size: blob.size}, [buf]);
-  }catch(err){
-    self.postMessage({type:'error', error: String(err && err.message || err)});
+/* === EXPORT_MIX_START === */
+/* Mezclador y cadena maestra en JavaScript puro para exportar MP3 rápido.
+   Corre dentro del Web Worker: no toca el DOM ni el estado de la app. */
+function exBiquad(type, freq, q, gainDb, rate){
+  const w0 = 2 * Math.PI * Math.min(freq, rate * 0.49) / rate;
+  const cs = Math.cos(w0), sn = Math.sin(w0);
+  const A = Math.pow(10, (gainDb || 0) / 40);
+  let b0, b1, b2, a0, a1, a2;
+  if(type === 'lowpass' || type === 'highpass'){
+    // En Web Audio, la Q de lowpass/highpass está en dB.
+    const alpha = sn / (2 * Math.pow(10, (q || 0) / 20));
+    if(type === 'lowpass'){ b0 = (1 - cs) / 2; b1 = 1 - cs; b2 = (1 - cs) / 2; }
+    else { b0 = (1 + cs) / 2; b1 = -(1 + cs); b2 = (1 + cs) / 2; }
+    a0 = 1 + alpha; a1 = -2 * cs; a2 = 1 - alpha;
+  } else if(type === 'peaking'){
+    const alpha = sn / (2 * Math.max(0.0001, q || 1));
+    b0 = 1 + alpha * A; b1 = -2 * cs; b2 = 1 - alpha * A;
+    a0 = 1 + alpha / A; a1 = -2 * cs; a2 = 1 - alpha / A;
+  } else if(type === 'lowshelf' || type === 'highshelf'){
+    const alpha = sn / 2 * Math.SQRT2;
+    const k = 2 * Math.sqrt(A) * alpha;
+    if(type === 'lowshelf'){
+      b0 = A * ((A + 1) - (A - 1) * cs + k);
+      b1 = 2 * A * ((A - 1) - (A + 1) * cs);
+      b2 = A * ((A + 1) - (A - 1) * cs - k);
+      a0 = (A + 1) + (A - 1) * cs + k;
+      a1 = -2 * ((A - 1) + (A + 1) * cs);
+      a2 = (A + 1) + (A - 1) * cs - k;
+    } else {
+      b0 = A * ((A + 1) + (A - 1) * cs + k);
+      b1 = -2 * A * ((A - 1) + (A + 1) * cs);
+      b2 = A * ((A + 1) + (A - 1) * cs - k);
+      a0 = (A + 1) - (A - 1) * cs + k;
+      a1 = 2 * ((A - 1) - (A + 1) * cs);
+      a2 = (A + 1) - (A - 1) * cs - k;
+    }
+  } else {
+    b0 = 1; b1 = 0; b2 = 0; a0 = 1; a1 = 0; a2 = 0;
   }
-};
-`;
+  return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
 }
 
+function exFilterInPlace(buf, c){
+  const b0 = c.b0, b1 = c.b1, b2 = c.b2, a1 = c.a1, a2 = c.a2;
+  let z1 = 0, z2 = 0;
+  for(let i = 0; i < buf.length; i++){
+    const x = buf[i];
+    const y = b0 * x + z1;
+    z1 = b1 * x - a1 * y + z2;
+    z2 = b2 * x - a2 * y;
+    buf[i] = y;
+  }
+}
+
+/* Port fiel del DynamicsCompressorNode de Web Audio (curva, rodilla,
+   ataque/release adaptativo y ganancia de compensación). */
+function exCompressor(L, R, rate, p){
+  const dbThreshold = p.threshold, dbKnee = p.knee, ratio = p.ratio;
+  const attackTime = Math.max(0.001, p.attack);
+  const releaseTime = p.release;
+  const MAX_PRE = 1024, MASK = 1023;
+  const preL = new Float32Array(MAX_PRE), preR = new Float32Array(MAX_PRE);
+  let preDelayFrames = Math.floor(0.006 * rate);
+  if(preDelayFrames > MAX_PRE - 1) preDelayFrames = MAX_PRE - 1;
+  let preRead = 0, preWrite = preDelayFrames;
+  const linearThreshold = Math.pow(10, dbThreshold / 20);
+  const slope = 1 / ratio;
+  function kneeCurve(x, k){
+    if(x < linearThreshold) return x;
+    return linearThreshold + (1 - Math.exp(-k * (x - linearThreshold))) / k;
+  }
+  function slopeAt(x, k){
+    if(x < linearThreshold) return 1;
+    const x2 = x * 1.001;
+    const xDb = 20 * Math.log10(x), x2Db = 20 * Math.log10(x2);
+    const yDb = 20 * Math.log10(kneeCurve(x, k)), y2Db = 20 * Math.log10(kneeCurve(x2, k));
+    return (y2Db - yDb) / (x2Db - xDb);
+  }
+  let minK = 0.1, maxK = 10000, k = 5;
+  const xAt = Math.pow(10, (dbThreshold + dbKnee) / 20);
+  for(let i = 0; i < 15; i++){
+    const s = slopeAt(xAt, k);
+    if(s < slope) maxK = k; else minK = k;
+    k = Math.sqrt(minK * maxK);
+  }
+  const kneeThresholdDb = dbThreshold + dbKnee;
+  const kneeThreshold = Math.pow(10, kneeThresholdDb / 20);
+  const yKneeThresholdDb = 20 * Math.log10(kneeCurve(kneeThreshold, k));
+  function saturate(x){
+    if(x < kneeThreshold) return kneeCurve(x, k);
+    const xDb = 20 * Math.log10(x);
+    const yDb = yKneeThresholdDb + slope * (xDb - kneeThresholdDb);
+    return Math.pow(10, yDb / 20);
+  }
+  const fullRangeGain = saturate(1);
+  const masterLinearGain = Math.pow(1 / fullRangeGain, 0.6);
+  const attackFrames = attackTime * rate;
+  const relBase = rate * releaseTime;
+  const satReleaseFrames = 0.0025 * rate;
+  const y1 = relBase * 0.09, y2 = relBase * 0.16, y3 = relBase * 0.42, y4 = relBase * 0.98;
+  const kA = 0.9999999999999998 * y1 + 1.8432219684323923e-16 * y2 - 1.9373394351676423e-16 * y3 + 8.824516011816245e-18 * y4;
+  const kB = -1.5788320352845888 * y1 + 2.3305837032074286 * y2 - 0.9141194204840429 * y3 + 0.1623677525612032 * y4;
+  const kC = 0.5334142869106424 * y1 - 1.272736789213631 * y2 + 0.9258856042207512 * y3 - 0.18656310191776226 * y4;
+  const kD = 0.08783463138207234 * y1 - 0.1694162967925622 * y2 + 0.08588057951595272 * y3 - 0.00429891410546283 * y4;
+  const kE = -0.042416883008123074 * y1 + 0.1115693827987602 * y2 - 0.09764676325265872 * y3 + 0.028494263462021576 * y4;
+  let detectorAverage = 0, compressorGain = 1, maxAttackDiff = -1;
+  const nDivisions = Math.floor(L.length / 32);
+  let frameIndex = 0;
+  for(let d = 0; d < nDivisions; d++){
+    if(!isFinite(detectorAverage)) detectorAverage = 1;
+    const desiredGain = detectorAverage;
+    const scaledDesiredGain = Math.asin(Math.max(0, Math.min(1, desiredGain))) / (0.5 * Math.PI);
+    let envelopeRate;
+    const isReleasing = scaledDesiredGain > compressorGain;
+    let compressionDiffDb = 20 * Math.log10(compressorGain / scaledDesiredGain);
+    if(isReleasing){
+      maxAttackDiff = -1;
+      if(!isFinite(compressionDiffDb)) compressionDiffDb = -1;
+      let x = compressionDiffDb;
+      x = Math.max(-12, x); x = Math.min(0, x); x = 0.25 * (x + 12);
+      const x2 = x * x, x3 = x2 * x, x4 = x2 * x2;
+      const relFrames = kA + kB * x + kC * x2 + kD * x3 + kE * x4;
+      const dbPerFrame = 5 / relFrames;
+      envelopeRate = Math.pow(10, dbPerFrame / 20);
+    } else {
+      if(!isFinite(compressionDiffDb)) compressionDiffDb = 1;
+      if(maxAttackDiff === -1 || maxAttackDiff < compressionDiffDb) maxAttackDiff = compressionDiffDb;
+      const effAttenDiffDb = Math.max(0.5, maxAttackDiff);
+      const x = 0.25 / effAttenDiffDb;
+      envelopeRate = 1 - Math.pow(x, 1 / attackFrames);
+    }
+    let loopFrames = 32;
+    while(loopFrames--){
+      const uL = L[frameIndex], uR = R[frameIndex];
+      preL[preWrite] = uL; preR[preWrite] = uR;
+      let compressorInput = Math.abs(uL);
+      const aR = Math.abs(uR);
+      if(aR > compressorInput) compressorInput = aR;
+      const absInput = compressorInput;
+      const shapedInput = saturate(absInput);
+      const attenuation = absInput <= 0.0001 ? 1 : shapedInput / absInput;
+      let attenuationDb = -20 * Math.log10(attenuation);
+      if(attenuationDb < 2) attenuationDb = 2;
+      const dbPerFrame = attenuationDb / satReleaseFrames;
+      const satReleaseRate = Math.pow(10, dbPerFrame / 20) - 1;
+      const rate2 = attenuation > detectorAverage ? satReleaseRate : 1;
+      detectorAverage += (attenuation - detectorAverage) * rate2;
+      if(detectorAverage > 1) detectorAverage = 1;
+      if(!isFinite(detectorAverage)) detectorAverage = 1;
+      if(envelopeRate < 1){
+        compressorGain += (scaledDesiredGain - compressorGain) * envelopeRate;
+      } else {
+        compressorGain *= envelopeRate;
+        if(compressorGain > 1) compressorGain = 1;
+      }
+      const postWarp = Math.sin(0.5 * Math.PI * compressorGain);
+      const totalGain = masterLinearGain * postWarp;
+      L[frameIndex] = preL[preRead] * totalGain;
+      R[frameIndex] = preR[preRead] * totalGain;
+      frameIndex++;
+      preRead = (preRead + 1) & MASK;
+      preWrite = (preWrite + 1) & MASK;
+    }
+  }
+  // Si sobra algún frame (no debería: el largo siempre es múltiplo de 128), se deja igual.
+}
+
+function exSoftClip(x){
+  const a = Math.abs(x);
+  if(a <= 0.8) return x;
+  const ac = a > 1 ? 1 : a;
+  const y = 0.8 + 0.2 * Math.tanh((ac - 0.8) / 0.2);
+  return x < 0 ? -y : y;
+}
+
+/* Eco estéreo con realimentación (equivalente al delay de buildMaster). */
+function exDelay(inL, inR, delaySec, rate){
+  const len = inL.length;
+  const hp = exBiquad('highpass', 300, 1, 0, rate);
+  const lp = exBiquad('lowpass', 3800, 1, 0, rate);
+  const T = Math.max(1, Math.round(delaySec * rate));
+  const dlL = new Float32Array(T), dlR = new Float32Array(T), drL = new Float32Array(T), drR = new Float32Array(T);
+  const outL = new Float32Array(len), outR = new Float32Array(len);
+  let w = 0;
+  let hz1L = 0, hz2L = 0, hz1R = 0, hz2R = 0, lz1L = 0, lz2L = 0, lz1R = 0, lz2R = 0;
+  const fb = 0.36, wet = 0.55;
+  for(let i = 0; i < len; i++){
+    let x = inL[i];
+    let y = hp.b0 * x + hz1L; hz1L = hp.b1 * x - hp.a1 * y + hz2L; hz2L = hp.b2 * x - hp.a2 * y;
+    const inHpL = y;
+    x = inR[i];
+    y = hp.b0 * x + hz1R; hz1R = hp.b1 * x - hp.a1 * y + hz2R; hz2R = hp.b2 * x - hp.a2 * y;
+    const inHpR = y;
+    const dlOutL = dlL[w], dlOutR = dlR[w], drOutL = drL[w], drOutR = drR[w];
+    x = drOutL; y = lp.b0 * x + lz1L; lz1L = lp.b1 * x - lp.a1 * y + lz2L; lz2L = lp.b2 * x - lp.a2 * y;
+    const fbL = y * fb;
+    x = drOutR; y = lp.b0 * x + lz1R; lz1R = lp.b1 * x - lp.a1 * y + lz2R; lz2R = lp.b2 * x - lp.a2 * y;
+    const fbR = y * fb;
+    dlL[w] = inHpL + fbL; dlR[w] = inHpR + fbR;
+    drL[w] = dlOutL; drR[w] = dlOutR;
+    outL[i] = (dlOutL + dlOutR) * 0.5 * wet;
+    outR[i] = (drOutL + drOutR) * 0.5 * wet;
+    w++; if(w >= T) w = 0;
+  }
+  return { left: outL, right: outR };
+}
+
+/* Reverb estilo Freeverb (8 peines + 4 pasatodos por canal), en el lugar. */
+function exReverbInPlace(L, R, rate, progress){
+  const len = L.length;
+  const hp = exBiquad('highpass', 220, 1, 0, rate);
+  const lp = exBiquad('lowpass', 7500, 1, 0, rate);
+  for(let i = 0; i < len; i++){ L[i] *= 0.32; R[i] *= 0.32; }
+  exFilterInPlace(L, hp); exFilterInPlace(L, lp);
+  exFilterInPlace(R, hp); exFilterInPlace(R, lp);
+  const scale = rate / 44100;
+  const combBase = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
+  const apBase = [556, 441, 341, 225];
+  const rt60 = 2.6, spread = 23;
+  const outGain = EX_REVERB_GAIN;
+  for(let ch = 0; ch < 2; ch++){
+    const buf = ch ? R : L;
+    const off = ch ? spread : 0;
+    const combD = [], combBuf = [], combIdx = new Int32Array(8), combStore = new Float64Array(8), combFb = new Float64Array(8);
+    for(let c = 0; c < 8; c++){
+      const D = Math.max(1, Math.round((combBase[c] + off) * scale));
+      combD.push(D); combBuf.push(new Float32Array(D));
+      combFb[c] = Math.pow(0.001, D / (rate * rt60));
+    }
+    const apD = [], apBuf = [], apIdx = new Int32Array(4);
+    for(let a = 0; a < 4; a++){
+      const D = Math.max(1, Math.round((apBase[a] + off) * scale));
+      apD.push(D); apBuf.push(new Float32Array(D));
+    }
+    for(let i = 0; i < len; i++){
+      const x = buf[i];
+      let y = 0;
+      for(let c = 0; c < 8; c++){
+        const b = combBuf[c], idx = combIdx[c];
+        const o = b[idx];
+        const st = o * 0.75 + combStore[c] * 0.25;
+        combStore[c] = st;
+        b[idx] = x + st * combFb[c];
+        let ni = idx + 1; if(ni >= combD[c]) ni = 0;
+        combIdx[c] = ni;
+        y += o;
+      }
+      for(let a = 0; a < 4; a++){
+        const b = apBuf[a], idx = apIdx[a];
+        const o = b[idx];
+        const inp = y;
+        y = o - inp;
+        b[idx] = inp + o * 0.5;
+        let ni = idx + 1; if(ni >= apD[a]) ni = 0;
+        apIdx[a] = ni;
+      }
+      buf[i] = y * outGain;
+    }
+    if(progress) progress(0.5 + ch * 0.5, 'Aplicando reverb…');
+  }
+}
+
+function exMixSong(payload, notes, progress){
+  const rate = payload.sampleRate, len = payload.length;
+  const dryL = new Float32Array(len), dryR = new Float32Array(len);
+  const needRev = payload.tracks.some(t => t.rev > 0);
+  const needDly = payload.tracks.some(t => t.dly > 0);
+  const revL = needRev ? new Float32Array(len) : null;
+  const revR = needRev ? new Float32Array(len) : null;
+  const dlyL = needDly ? new Float32Array(len) : null;
+  const dlyR = needDly ? new Float32Array(len) : null;
+  const tmp = new Float32Array(len);
+  const room = payload.room;
+  const spb = payload.spb;
+  for(let ti = 0; ti < payload.tracks.length; ti++){
+    const tr = payload.tracks[ti];
+    tmp.fill(0);
+    for(let e = 0; e < tr.events.length; e++){
+      const ev = tr.events[e];
+      const src = notes[ev.ni];
+      if(!src) continue;
+      const base = ev.start;
+      let n = src.length;
+      if(base >= len) continue;
+      if(base + n > len) n = len - base;
+      for(let i = 0; i < n; i++) tmp[base + i] += src[i];
+    }
+    const hp = exBiquad('highpass', tr.hp || 90, 0.6, 0, rate);
+    const b0 = hp.b0, b1 = hp.b1, b2 = hp.b2, a1 = hp.a1, a2 = hp.a2;
+    let z1 = 0, z2 = 0;
+    const p = Math.max(-1, Math.min(1, tr.pan || 0));
+    const ang = (p + 1) * Math.PI / 4;
+    const panL = Math.cos(ang), panR = Math.sin(ang);
+    const vol = tr.vol * room;
+    const revAmt = tr.rev || 0, dlyAmt = tr.dly || 0;
+    // Curva de automatización efectiva, igual que scheduleTrackGain desde el inicio.
+    let pts = null, pi = 1;
+    if(tr.autoPoints && tr.autoPoints.length){
+      const sorted = tr.autoPoints.slice().sort((a, b) => a.t - b.t);
+      pts = [{ t: 0, v: sorted[0].v }];
+      for(let k = 1; k < sorted.length; k++) pts.push({ t: sorted[k].t, v: sorted[k].v });
+    }
+    const beatInc = 1 / (rate * spb);
+    let curV = pts ? pts[0].v : 1;
+    for(let i = 0; i < len; i++){
+      const x = tmp[i];
+      let y = b0 * x + z1;
+      z1 = b1 * x - a1 * y + z2;
+      z2 = b2 * x - a2 * y;
+      let g = vol;
+      if(pts){
+        const beat = i * beatInc;
+        if(pi < pts.length && beat > pts[pi].t){
+          while(pi < pts.length && beat > pts[pi].t) pi++;
+          curV = pi < pts.length
+            ? pts[pi - 1].v + (pts[pi].v - pts[pi - 1].v) * ((beat - pts[pi - 1].t) / Math.max(0.0001, pts[pi].t - pts[pi - 1].t))
+            : pts[pts.length - 1].v;
+        } else if(pi >= pts.length){
+          curV = pts[pts.length - 1].v;
+        }
+        g *= curV;
+      }
+      const l = y * g * panL, r = y * g * panR;
+      dryL[i] += l; dryR[i] += r;
+      if(revL){ revL[i] += l * revAmt; revR[i] += r * revAmt; }
+      if(dlyL){ dlyL[i] += l * dlyAmt; dlyR[i] += r * dlyAmt; }
+    }
+    if(progress) progress((ti + 1) / payload.tracks.length * 0.7, 'Mezclando pistas…');
+  }
+  if(progress) progress(0.72, 'Aplicando efectos…');
+  let delayOut = null;
+  if(dlyL) delayOut = exDelay(dlyL, dlyR, payload.delaySec, rate);
+  // La salida del eco también alimenta la reverb (dWet -> send).
+  let wetL = revL, wetR = revR;
+  if(delayOut){
+    if(!wetL){
+      wetL = delayOut.left.slice(); wetR = delayOut.right.slice();
+    } else {
+      for(let i = 0; i < len; i++){ wetL[i] += delayOut.left[i]; wetR[i] += delayOut.right[i]; }
+    }
+  }
+  if(wetL){
+    exReverbInPlace(wetL, wetR, rate, (p, label) => {
+      if(progress) progress(0.72 + p * 0.2, label);
+    });
+  }
+  for(let i = 0; i < len; i++){
+    dryL[i] = (dryL[i] + (wetL ? wetL[i] : 0) + (delayOut ? delayOut.left[i] : 0)) * 0.9;
+    dryR[i] = (dryR[i] + (wetR ? wetR[i] : 0) + (delayOut ? delayOut.right[i] : 0)) * 0.9;
+  }
+  wetL = null; wetR = null; delayOut = null;
+  if(progress) progress(0.93, 'Masterizando…');
+  const rate2 = rate;
+  const eq = [
+    exBiquad('highpass', 28, 0.7, 0, rate2),
+    exBiquad('peaking', 320, 0.9, -2.5, rate2),
+    exBiquad('lowshelf', 90, 1, 1.5, rate2),
+    exBiquad('highshelf', 9000, 1, 2, rate2)
+  ];
+  for(let f = 0; f < eq.length; f++){
+    exFilterInPlace(dryL, eq[f]);
+    exFilterInPlace(dryR, eq[f]);
+  }
+  exCompressor(dryL, dryR, rate, { threshold: -16, knee: 12, ratio: 2.2, attack: 0.02, release: 0.2 });
+  for(let i = 0; i < len; i++){ dryL[i] *= 1.15; dryR[i] *= 1.15; }
+  exCompressor(dryL, dryR, rate, { threshold: -4, knee: 0, ratio: 20, attack: 0.002, release: 0.08 });
+  for(let i = 0; i < len; i++){
+    dryL[i] = exSoftClip(dryL[i]);
+    dryR[i] = exSoftClip(dryR[i]);
+  }
+  if(progress) progress(1, 'Mezcla lista');
+  return { left: dryL, right: dryR };
+}
+/* === EXPORT_MIX_END === */
+
+/* Ganancia de la reverb (calibrada para sonar al mismo nivel que el convolver). */
+const EX_REVERB_GAIN = 0.0222;
+
 let mp3Worker = null;
-async function exportMp3ViaWorker(payload, onProgress){
-  if(typeof Worker === 'undefined') throw new Error('Worker no disponible');
+let mp3WorkerReject = null;
+let mp3Exporting = false;
+let mp3HideTimer = 0;
+const EXPORT_RATE = 44100;
+const EXPORT_KBPS = 192;
+const NOTE_BOUNCE_TAIL = 3.5;
+const NOTE_BOUNCE_CACHE_MAX = 420;
+const noteBounceCache = new Map();
+
+function buildExportWorkerSource(){
+  const scripts = Array.from(document.scripts).map(s => s.textContent || '');
+  const lame = scripts.filter(t => t.trim().indexOf('function lamejs') === 0).join('\n');
+  const app = scripts.filter(t => t.indexOf('function exMixSong') >= 0).join('\n');
+  const encStart = app.indexOf('function floatToInt16');
+  const encEnd = app.indexOf('function exBiquad', encStart);
+  const dspStart = app.indexOf('/* === EXPORT_MIX_START === */');
+  const dspEnd = app.indexOf('/* === EXPORT_MIX_END === */', dspStart);
+  if(!lame || encStart < 0 || encEnd < 0 || dspStart < 0 || dspEnd < 0){
+    throw new Error('No se pudo preparar el exportador');
+  }
+  return [
+    '"use strict";',
+    'const window = self;',
+    'const document = { getElementById: function(){ return null; }, querySelector: function(){ return null; } };',
+    'const localStorage = { getItem: function(){ return null; }, setItem: function(){}, removeItem: function(){} };',
+    lame,
+    app.slice(encStart, encEnd),
+    app.slice(dspStart, dspEnd),
+    'const EX_REVERB_GAIN = ' + EX_REVERB_GAIN + ';',
+    'self.onmessage = async function(e){',
+    '  const msg = e.data || {};',
+    '  if(msg.type !== "export") return;',
+    '  try{',
+    '    const payload = msg.payload;',
+    '    const progress = function(pct, label){ self.postMessage({ type: "progress", pct: pct, label: label }); };',
+    '    progress(30, "Mezclando pistas…");',
+    '    const mix = exMixSong(payload, msg.notes, function(p, label){',
+    '      progress(30 + Math.round(p * 30), label || "Mezclando pistas…");',
+    '    });',
+    '    progress(60, "Codificando MP3 0%…");',
+    '    const buffer = {',
+    '      sampleRate: payload.sampleRate, numberOfChannels: 2, length: mix.left.length,',
+    '      getChannelData: function(i){ return i ? mix.right : mix.left; }',
+    '    };',
+    '    const blob = await encodeMp3(buffer, payload.kbps || 192, function(p){',
+    '      progress(60 + Math.round(p * 38), "Codificando MP3 " + Math.round(p * 100) + "%");',
+    '    });',
+    '    const out = await blob.arrayBuffer();',
+    '    self.postMessage({ type: "done", buffer: out, size: blob.size }, [out]);',
+    '  }catch(err){',
+    '    self.postMessage({ type: "error", error: String((err && err.message) || err) });',
+    '  }',
+    '};'
+  ].join('\n');
+}
+
+async function exportMp3ViaWorker(payload, notes, onProgress){
+  if(typeof Worker === 'undefined') throw new Error('Tu navegador no permite exportar en segundo plano');
   const src = buildExportWorkerSource();
-  const blob = new Blob([src], {type:'application/javascript'});
-  const url = URL.createObjectURL(blob);
-  const worker = new Worker(url);
+  const url = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+  let worker;
+  try{ worker = new Worker(url); }
+  catch(e){ URL.revokeObjectURL(url); throw new Error('No se pudo iniciar el exportador'); }
   mp3Worker = worker;
   return await new Promise((resolve, reject) => {
+    let finished = false;
+    const cleanup = () => {
+      if(finished) return;
+      finished = true;
+      try{ URL.revokeObjectURL(url); }catch(_){}
+      try{ worker.terminate(); }catch(_){}
+      if(mp3Worker === worker) mp3Worker = null;
+      if(mp3WorkerReject === cancel) mp3WorkerReject = null;
+    };
+    const cancel = (err) => { cleanup(); reject(err || new Error('CANCELLED')); };
+    mp3WorkerReject = cancel;
     worker.onmessage = (e) => {
       const msg = e.data || {};
-      if(msg.type === 'progress'){ onProgress(msg.pct, msg.label); return; }
+      if(msg.type === 'progress'){ if(!finished) onProgress(msg.pct, msg.label); return; }
       if(msg.type === 'done'){
-        URL.revokeObjectURL(url);
-        worker.terminate(); mp3Worker = null;
-        resolve(new Blob([msg.buffer], {type:'audio/mpeg'}));
+        cleanup();
+        resolve(new Blob([msg.buffer], { type: 'audio/mpeg' }));
         return;
       }
-      if(msg.type === 'error'){
-        URL.revokeObjectURL(url);
-        worker.terminate(); mp3Worker = null;
-        reject(new Error(msg.error || 'Error en worker'));
-      }
+      if(msg.type === 'error'){ cleanup(); reject(new Error(msg.error || 'Error al exportar')); return; }
     };
     worker.onerror = (err) => {
-      URL.revokeObjectURL(url);
-      worker.terminate(); mp3Worker = null;
-      reject(new Error((err && err.message) || 'Error en worker'));
+      cleanup();
+      reject(new Error((err && err.message) || 'Error en el exportador'));
     };
-    worker.postMessage({type:'export', payload});
+    const transfers = notes.map(s => s.buffer);
+    worker.postMessage({ type: 'export', payload, notes }, transfers);
   });
 }
 
+async function bounceNoteForExport(instrument, freq, durSec, vel, cacheKey){
+  const cached = noteBounceCache.get(cacheKey);
+  if(cached) return cached;
+  const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if(!Offline) throw new Error('Este navegador no permite renderizar audio');
+  const len = Math.max(0.1, durSec + NOTE_BOUNCE_TAIL);
+  const off = new Offline(1, Math.ceil(len * EXPORT_RATE), EXPORT_RATE);
+  playVoice(off, instrument, freq, 0, durSec, vel, off.destination);
+  const rendered = await off.startRendering();
+  const src = rendered.getChannelData(0);
+  let end = src.length;
+  const thr = 1e-4;
+  while(end > 0 && Math.abs(src[end - 1]) < thr) end--;
+  end = Math.min(src.length, end + Math.round(EXPORT_RATE * 0.03));
+  const samples = src.slice(0, end);
+  if(noteBounceCache.size >= NOTE_BOUNCE_CACHE_MAX){
+    const oldest = noteBounceCache.keys().next().value;
+    noteBounceCache.delete(oldest);
+  }
+  noteBounceCache.set(cacheKey, samples);
+  return samples;
+}
+
 async function exportMp3(){
+  if(mp3Exporting) return;
   const anySolo = state.tracks.some(t => t.solo);
-  const tracks = state.tracks.filter(t => !t.mute && (!anySolo || t.solo) && t.notes.length);
-  if(!tracks.length){ flash("No hay notas para exportar"); return; }
+  const active = [];
+  state.tracks.forEach((tr, index) => {
+    if(tr.mute || (anySolo && !tr.solo) || !tr.notes || !tr.notes.length) return;
+    active.push({ tr, index });
+  });
+  if(!active.length){ flash("No hay notas para exportar"); return; }
 
   mp3Cancelled = false;
+  mp3Exporting = true;
   mp3Btn.disabled = true;
   const label = mp3Btn.textContent;
   mp3Btn.textContent = "Generando…";
@@ -3279,66 +3676,77 @@ async function exportMp3(){
   };
   timer = setInterval(tick, 500);
   tick();
-  setMp3Progress(true, 5, 'Preparando exportación…', 'Tiempo transcurrido: 0 s');
+  setMp3Progress(true, 2, 'Preparando exportación…', 'Tiempo transcurrido: 0 s');
 
   try{
-    const payload = {
-      tempo: state.tempo,
-      beats: songBeats(),
-      tracks: state.tracks.map(tr => ({
-        id: tr.id, name: tr.name, instrument: tr.instrument,
-        color: tr.color, vol: tr.vol, mute: !!tr.mute, solo: !!tr.solo,
-        automationOn: !!tr.automationOn, automation: (tr.automation||[]).map(p=>({t:p.t,v:p.v})),
-        notes: (tr.notes||[]).map(n=>({time:n.time, step:n.step, acc:n.acc, dur:n.dur}))
-      }))
-    };
+    const spb = 60 / state.tempo;
+    const seconds = songBeats() * spb + 4;
+    const totalLen = Math.ceil(seconds * EXPORT_RATE / 128) * 128;
+    const room = mixHeadroom(active.length);
 
-    setMp3Progress(true, null, 'Renderizando audio…', 'Iniciando renderizado');
-    let blob;
-    try {
-      blob = await exportMp3ViaWorker(payload, (pct, msg) => {
-        if(mp3Cancelled) return;
-        setMp3Progress(true, pct, msg || 'Exportando…', null);
-      });
-    } catch(workerErr) {
-      if(mp3Cancelled) throw workerErr;
-      console.warn('Worker export failed, fallback to main thread', workerErr);
-      // Fallback en hilo principal
-      setMp3Progress(true, null, 'Renderizando audio (modo compatibilidad)…', 'Puede tardar y la pantalla puede quedarse quieta');
-      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-      await new Promise(r => setTimeout(r, 120));
-      const spb = 60 / state.tempo;
-      const seconds = songBeats() * spb + 4;
-      const rate = 44100;
-      const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-      if(!Offline) throw workerErr;
-      const off = new Offline(2, Math.ceil(seconds * rate), rate);
-      const chain = buildMaster(off);
-      setDelayTempo(chain, state.tempo);
-      const room = mixHeadroom(tracks.length);
-      const main = off.createGain(); main.gain.value = room; main.connect(chain.master);
-      const rev = off.createGain(); rev.gain.value = room; rev.connect(chain.send);
-      const dly = off.createGain(); dly.gain.value = room; dly.connect(chain.delay);
-      const buses = new Map();
-      state.tracks.forEach((tr, index) => buses.set(tr, makeTrackBus(off, tr, index, { dry: main, rev, dly })));
-      for(const tr of state.tracks) scheduleTrackGain(buses.get(tr).gain, tr, 0.1, spb);
-      state.tracks.forEach((tr, index) => {
-        if(tr.mute || (anySolo && !tr.solo)) return;
-        const bus = buses.get(tr);
-        for(const p of performNotes(tr, index)){
-          playVoice(off, tr.instrument, freqOf(p.note), Math.max(0.02, 0.1 + p.note.time * spb + p.off), p.note.dur * spb, p.vel, bus);
+    // 1) Recolectar eventos y notas únicas (instrumento + altura + duración + intensidad).
+    const unique = new Map();
+    const uniqueList = [];
+    const tracksPayload = [];
+    active.forEach(({ tr, index }) => {
+      const inst = tr.instrument;
+      const mix = mixFor(inst);
+      const events = [];
+      for(const p of performNotes(tr, index)){
+        const n = p.note;
+        const durBeatsQ = Math.max(0.125, Math.round(n.dur * 8) / 8);
+        const durSec = durBeatsQ * spb;
+        const vel = Math.max(0.2, Math.min(1, Math.round(p.vel / 0.05) * 0.05));
+        const freq = freqOf(n);
+        const key = inst + '|' + Math.round(freq * 100) + '|' + Math.round(durSec * 1000) + '|' + Math.round(vel * 100);
+        let u = unique.get(key);
+        if(!u){
+          u = { idx: uniqueList.length, instrument: inst, freq, durSec, vel, samples: null };
+          unique.set(key, u);
+          uniqueList.push(u);
         }
+        const startSec = Math.max(0.02, 0.1 + n.time * spb + p.off);
+        events.push({ ni: u.idx, start: Math.round(startSec * EXPORT_RATE) });
+      }
+      tracksPayload.push({
+        vol: tr.vol,
+        pan: autoPan(tr, index),
+        hp: mix.hp || 90,
+        rev: mix.rev || 0,
+        dly: mix.dly || 0,
+        autoPoints: (tr.automationOn && tr.automation && tr.automation.length)
+          ? tr.automation.map(pt => ({ t: pt.t, v: pt.v }))
+          : null,
+        events
       });
+    });
+
+    // 2) Renderizar una vez cada nota única (se cachea entre exportaciones).
+    let bounced = 0;
+    for(const u of uniqueList){
       if(mp3Cancelled) throw new Error('CANCELLED');
-      const rendered = await off.startRendering();
+      u.samples = await bounceNoteForExport(u.instrument, u.freq, u.durSec, u.vel,
+        u.instrument + '|' + Math.round(u.freq * 100) + '|' + Math.round(u.durSec * 1000) + '|' + Math.round(u.vel * 100));
       if(mp3Cancelled) throw new Error('CANCELLED');
-      setMp3Progress(true, 55, 'Codificando MP3 0%…', null);
-      blob = await encodeMp3(rendered, 192, (p) => {
-        if(mp3Cancelled) throw new Error('CANCELLED');
-        const pct = 55 + Math.round(p * 40);
-        setMp3Progress(true, pct, 'Codificando MP3 ' + Math.round(p * 100) + '%', null);
-      });
+      bounced++;
+      setMp3Progress(true, 2 + Math.round(bounced / uniqueList.length * 28),
+        'Preparando notas… ' + bounced + '/' + uniqueList.length, null);
+      if((bounced % 4) === 0) await new Promise(r => setTimeout(r, 0));
     }
+    if(mp3Cancelled) throw new Error('CANCELLED');
+
+    // 3) Mezclar, masterizar y codificar en el worker (fuera del hilo de la página).
+    let delaySec = spb * 0.75;
+    while(delaySec > 1.2) delaySec /= 2;
+    const payload = {
+      tempo: state.tempo, spb, sampleRate: EXPORT_RATE, length: totalLen, room,
+      kbps: EXPORT_KBPS, delaySec, tracks: tracksPayload
+    };
+    const notes = uniqueList.map(u => u.samples.slice());
+    setMp3Progress(true, 30, 'Mezclando pistas…', null);
+    const blob = await exportMp3ViaWorker(payload, notes, (pct, msg) => {
+      if(!mp3Cancelled) setMp3Progress(true, pct, msg || 'Exportando…', null);
+    });
     if(mp3Cancelled) throw new Error('CANCELLED');
 
     setMp3Progress(true, 98, 'Guardando archivo…', null);
@@ -3362,20 +3770,22 @@ async function exportMp3(){
     }
   }finally{
     if(timer) clearInterval(timer);
+    mp3Exporting = false;
     mp3Btn.disabled = false;
     mp3Btn.textContent = label;
-    setTimeout(() => setMp3Progress(false, 0, '', ''), mp3Cancelled ? 0 : 1200);
+    if(mp3HideTimer) clearTimeout(mp3HideTimer);
+    mp3HideTimer = setTimeout(() => { mp3HideTimer = 0; setMp3Progress(false, 0, '', ''); }, mp3Cancelled ? 0 : 1200);
   }
 }
 
 document.addEventListener('click', (e) => {
   if(e.target && e.target.id === 'mp3CancelBtn'){
     mp3Cancelled = true;
+    if(mp3WorkerReject){ try{ mp3WorkerReject(new Error('CANCELLED')); }catch(_){} mp3WorkerReject = null; }
     if(mp3Worker){ try{ mp3Worker.terminate(); }catch(_){} mp3Worker = null; }
     setMp3Progress(false, 0, '', 'Cancelado');
   }
 });
-
 /* =========================================================
    8. Texto (importar)
    ========================================================= */
