@@ -3154,6 +3154,110 @@ function setMp3Progress(show, pct, label, detail){
   if(det && detail != null) det.textContent = detail;
 }
 
+function buildExportWorkerSource(){
+  const scriptText = Array.from(document.scripts).map(s=>s.textContent||'').join('\n');
+  function cut(a,b){ const ia=scriptText.indexOf(a); const ib=scriptText.indexOf(b, ia); if(ia<0||ib<0) throw new Error('chunk:'+a.slice(0,30)); return scriptText.slice(ia,ib); }
+  const chunk1 = cut('const NOTE_NAMES = [', 'function buildScore(){');
+  const autoStart = scriptText.indexOf('function automationValueAt');
+  const autoEnd = scriptText.indexOf('function smoothPath', autoStart);
+  const strumStart = scriptText.indexOf('const STRUM');
+  const perfEnd = scriptText.indexOf('function collectEvents');
+  const encStart = scriptText.indexOf('function floatToInt16');
+  const encEnd = scriptText.indexOf('function parseSongText', encStart);
+  if(autoStart<0||autoEnd<0||strumStart<0||perfEnd<0||encStart<0||encEnd<0) throw new Error('chunks missing');
+  const chunkAuto = scriptText.slice(autoStart, autoEnd);
+  const chunkPerf = scriptText.slice(strumStart, perfEnd);
+  const chunkEnc = scriptText.slice(encStart, encEnd);
+  return `
+const window = self;
+const document = {getElementById:()=>null,createElement:()=>({getContext:()=>({measureText:()=>({width:10}),font:''}),style:{}}),querySelector:()=>null,body:{appendChild:()=>{},removeChild:()=>{}}};
+const localStorage = {getItem:()=>null,setItem:()=>{},removeItem:()=>{}};
+const alert = ()=>{};
+${chunk1}
+${chunkAuto}
+${chunkPerf}
+${chunkEnc}
+self.onmessage = async (e) => {
+  const msg = e.data || {};
+  if(msg.type !== 'export') return;
+  try{
+    const payload = msg.payload;
+    state.tempo = payload.tempo;
+    state.beats = payload.beats;
+    state.tracks = payload.tracks;
+    state.loop = false;
+    const anySolo = state.tracks.some(t => t.solo);
+    const tracks = state.tracks.filter(t => !t.mute && (!anySolo || t.solo) && t.notes && t.notes.length);
+    if(!tracks.length){ self.postMessage({type:'error', error:'No hay notas para exportar'}); return; }
+    const spb = 60 / state.tempo;
+    const seconds = (function(){ let max = state.beats; for(const tr of state.tracks){ for(const n of (tr.notes||[])) max = Math.max(max, n.time + n.dur); } return Math.ceil(Math.max(max,4)/4)*4; })() * spb + 4;
+    const rate = 44100;
+    const off = new OfflineAudioContext(2, Math.ceil(seconds * rate), rate);
+    const chain = buildMaster(off);
+    setDelayTempo(chain, state.tempo);
+    const room = mixHeadroom(tracks.length);
+    const main = off.createGain(); main.gain.value = room; main.connect(chain.master);
+    const rev = off.createGain(); rev.gain.value = room; rev.connect(chain.send);
+    const dly = off.createGain(); dly.gain.value = room; dly.connect(chain.delay);
+    const buses = new Map();
+    state.tracks.forEach((tr, index) => buses.set(tr, makeTrackBus(off, tr, index, { dry: main, rev, dly })));
+    for(const tr of state.tracks) scheduleTrackGain(buses.get(tr).gain, tr, 0.1, spb);
+    state.tracks.forEach((tr, index) => {
+      if(tr.mute || (anySolo && !tr.solo)) return;
+      const bus = buses.get(tr);
+      for(const p of performNotes(tr, index)){
+        playVoice(off, tr.instrument, freqOf(p.note), Math.max(0.02, 0.1 + p.note.time * spb + p.off), p.note.dur * spb, p.vel, bus);
+      }
+    });
+    self.postMessage({type:'progress', pct:null, label:'Renderizando audio…'});
+    const rendered = await off.startRendering();
+    self.postMessage({type:'progress', pct:55, label:'Codificando MP3 0%…'});
+    const blob = await encodeMp3(rendered, 192, (p) => {
+      const pct = 55 + Math.round(p * 40);
+      self.postMessage({type:'progress', pct, label:'Codificando MP3 ' + Math.round(p * 100) + '%'});
+    });
+    const buf = await blob.arrayBuffer();
+    self.postMessage({type:'done', buffer: buf, size: blob.size}, [buf]);
+  }catch(err){
+    self.postMessage({type:'error', error: String(err && err.message || err)});
+  }
+};
+`;
+}
+
+let mp3Worker = null;
+async function exportMp3ViaWorker(payload, onProgress){
+  if(typeof Worker === 'undefined') throw new Error('Worker no disponible');
+  const src = buildExportWorkerSource();
+  const blob = new Blob([src], {type:'application/javascript'});
+  const url = URL.createObjectURL(blob);
+  const worker = new Worker(url);
+  mp3Worker = worker;
+  return await new Promise((resolve, reject) => {
+    worker.onmessage = (e) => {
+      const msg = e.data || {};
+      if(msg.type === 'progress'){ onProgress(msg.pct, msg.label); return; }
+      if(msg.type === 'done'){
+        URL.revokeObjectURL(url);
+        worker.terminate(); mp3Worker = null;
+        resolve(new Blob([msg.buffer], {type:'audio/mpeg'}));
+        return;
+      }
+      if(msg.type === 'error'){
+        URL.revokeObjectURL(url);
+        worker.terminate(); mp3Worker = null;
+        reject(new Error(msg.error || 'Error en worker'));
+      }
+    };
+    worker.onerror = (err) => {
+      URL.revokeObjectURL(url);
+      worker.terminate(); mp3Worker = null;
+      reject(new Error((err && err.message) || 'Error en worker'));
+    };
+    worker.postMessage({type:'export', payload});
+  });
+}
+
 async function exportMp3(){
   const anySolo = state.tracks.some(t => t.solo);
   const tracks = state.tracks.filter(t => !t.mute && (!anySolo || t.solo) && t.notes.length);
@@ -3175,54 +3279,21 @@ async function exportMp3(){
   setMp3Progress(true, 5, 'Preparando exportación…', 'Tiempo transcurrido: 0 s');
 
   try{
-    const spb = 60 / state.tempo;
-    const seconds = songBeats() * spb + 4;
-    const rate = 44100;
-    const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    const off = new Offline(2, Math.ceil(seconds * rate), rate);
-    const chain = buildMaster(off);
-    setDelayTempo(chain, state.tempo);
-    const room = mixHeadroom(tracks.length);
-    const main = off.createGain(); main.gain.value = room; main.connect(chain.master);
-    const rev = off.createGain(); rev.gain.value = room; rev.connect(chain.send);
-    const dly = off.createGain(); dly.gain.value = room; dly.connect(chain.delay);
+    const payload = {
+      tempo: state.tempo,
+      beats: songBeats(),
+      tracks: state.tracks.map(tr => ({
+        id: tr.id, name: tr.name, instrument: tr.instrument,
+        color: tr.color, vol: tr.vol, mute: !!tr.mute, solo: !!tr.solo,
+        automationOn: !!tr.automationOn, automation: (tr.automation||[]).map(p=>({t:p.t,v:p.v})),
+        notes: (tr.notes||[]).map(n=>({time:n.time, step:n.step, acc:n.acc, dur:n.dur}))
+      }))
+    };
 
-    const buses = new Map();
-    state.tracks.forEach((tr, index) => buses.set(tr, makeTrackBus(off, tr, index, { dry: main, rev, dly })));
-
-    for(const tr of state.tracks) scheduleTrackGain(buses.get(tr).gain, tr, 0.1, spb);
-
-    state.tracks.forEach((tr, index) => {
-      if(tr.mute || (anySolo && !tr.solo)) return;
-      const bus = buses.get(tr);
-      for(const p of performNotes(tr, index)){
-        playVoice(off, tr.instrument, freqOf(p.note), Math.max(0.02, 0.1 + p.note.time * spb + p.off), p.note.dur * spb, p.vel, bus);
-      }
-    });
-
-    setMp3Progress(true, null, 'Renderizando audio… (puede tardar unos segundos)', null);
-    // give the browser a chance to paint the modal before heavy rendering
-    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
-    await new Promise(r => setTimeout(r, 120));
-    if(mp3Cancelled) throw new Error('CANCELLED');
-    let rendered;
-    try {
-      rendered = await Promise.race([
-        off.startRendering(),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('La renderización tardó demasiado. Prueba con una canción más corta.')), 180000))
-      ]);
-    } catch(renderErr) {
-      if(mp3Cancelled) throw new Error('CANCELLED');
-      throw renderErr;
-    }
-    if(mp3Cancelled) throw new Error('CANCELLED');
-
-    setMp3Progress(true, 55, 'Codificando MP3 0%…', null);
-    await new Promise(r => setTimeout(r, 20));
-    const blob = await encodeMp3(rendered, 192, (p) => {
-      if(mp3Cancelled) throw new Error('CANCELLED');
-      const pct = 55 + Math.round(p * 40);
-      setMp3Progress(true, pct, 'Codificando MP3 ' + Math.round(p * 100) + '%', null);
+    setMp3Progress(true, null, 'Renderizando audio…', 'Iniciando renderizado');
+    const blob = await exportMp3ViaWorker(payload, (pct, msg) => {
+      if(mp3Cancelled) return;
+      setMp3Progress(true, pct, msg || 'Exportando…', null);
     });
     if(mp3Cancelled) throw new Error('CANCELLED');
 
@@ -3256,6 +3327,7 @@ async function exportMp3(){
 document.addEventListener('click', (e) => {
   if(e.target && e.target.id === 'mp3CancelBtn'){
     mp3Cancelled = true;
+    if(mp3Worker){ try{ mp3Worker.terminate(); }catch(_){} mp3Worker = null; }
     setMp3Progress(false, 0, '', 'Cancelado');
   }
 });
